@@ -1036,6 +1036,56 @@ def _outline_bare_title(outline_title: str) -> str:
     return _OUTLINE_CHAPTER_PREFIX.sub("", outline_title.strip(), count=1).strip()
 
 
+# A PDF outline names a chapter in its own notation: often just the number
+# ("2. Grundlagen der Prüftechnik") while the typeset heading repeats the
+# language's label word ("Kapitel 2. Grundlagen der Prüftechnik") and may wrap onto several
+# lines.  One prefix per language does not scale, so the matcher never looks at
+# the label: it strips ONE leading label word together with the ordinal from
+# either side and compares the remaining title text (plus the ordinal when both
+# sides carry one).
+_LEADING_ORDINAL = re.compile(
+    r"^\s*(?:(?P<label>[^\W\d_]{2,})\s+)?"
+    r"(?:(?P<num>\d{1,3})|(?P<roman>[IVXLCDMivxlcdm]{1,7}))"
+    r"\s*(?:[.):\-–—]\s*|\s+|$)"
+    r"(?P<rest>.*)$"
+)
+_TITLE_SEPARATORS = re.compile(r"[^\w\s]+", re.UNICODE)
+
+
+def _outline_title_parts(text: str) -> tuple[int | None, str]:
+    """Return ``(chapter number, comparable title)`` for an outline title or line.
+
+    The label word is dropped whatever it is (``Kapitel``, ``Chapter``,
+    ``Chapitre``, ``Chương``, …) — the comparison does not depend on listing
+    languages.  Punctuation is removed on both sides so ``Kapitel 4: Testen``
+    and the outline's ``4. Testen`` compare equal.  Internal whitespace is
+    kept as-is on purpose: a line with irregular spacing (a running header) is
+    only matched by the letter-spaced fallback, not here.
+    """
+    folded = _line_title_text(text).strip().casefold()
+    number: int | None = None
+    match = _LEADING_ORDINAL.match(folded)
+    if match:
+        if match.group("num"):
+            number = int(match.group("num"))
+        else:
+            number = _roman_to_int(match.group("roman").upper())
+        folded = match.group("rest")
+    title = _TITLE_SEPARATORS.sub(" ", folded).strip()
+    return number, title
+
+
+def _titles_match(candidate: str, outline_number: int | None,
+                  outline_title: str) -> bool:
+    """True when *candidate* carries the outline title's text (and number)."""
+    cand_number, cand_title = _outline_title_parts(candidate)
+    if not cand_title or cand_title != outline_title:
+        return False
+    if outline_number is not None and cand_number is not None and cand_number != outline_number:
+        return False
+    return True
+
+
 def _normalized_heading(line: str) -> str:
     return _line_title_text(line).strip().rstrip(".").casefold()
 
@@ -1070,26 +1120,30 @@ def _line_matches_outline_title(lines: list[str], index: int, outline_title: str
     if heading_cf == bare_cf or heading_cf == full_cf or line.casefold() == bare_cf:
         return _chapter_start_at(lines, index)
 
-    if index + 1 < len(lines) and not _is_disqualified_chapter_line(lines[index + 1]):
-        combined = f"{line} {lines[index + 1].strip()}".casefold()
-        if combined == bare_cf or combined == full_cf:
-            return _chapter_start_at(lines, index)
-
-    if _CHAPTER_MARKER.match(line):
-        for look in range(index + 1, min(index + 4, len(lines))):
+    # Language-independent comparison: the outline may carry the number alone
+    # ("2. Grundlagen der Prüftechnik") while the heading names the label word
+    # ("Kapitel 2. Grundlagen der Prüftechnik"). The same pass joins wrapped
+    # headings: a title can break over up to three lines, and a bare
+    # "CHAPTER N" marker can stand alone above its title. Matching stops at the
+    # first line combination whose title text (and ordinal) equals the outline
+    # title, so a longer join cannot match by accident.
+    out_number, out_title = _outline_title_parts(outline_title)
+    if out_title and _titles_match(line, out_number, out_title):
+        return _chapter_start_at(lines, index)
+    if out_title:
+        joined = line
+        consumed = 1
+        for look in range(index + 1, min(index + 5, len(lines))):
             if _is_disqualified_chapter_line(lines[look]):
                 continue
-            if _normalized_heading(lines[look]) == bare_cf:
-                return index
-            if look + 1 < len(lines) and not _is_disqualified_chapter_line(lines[look + 1]):
-                pair = f"{lines[look].strip()} {lines[look + 1].strip()}".casefold()
-                if pair == bare_cf:
+            joined = f"{joined} {lines[look].strip()}"
+            consumed += 1
+            if _titles_match(joined, out_number, out_title):
+                if _CHAPTER_MARKER.match(line):
                     return index
-                # Long display titles can wrap onto a third line.
-                if look + 2 < len(lines) and not _is_disqualified_chapter_line(lines[look + 2]):
-                    triple = f"{pair} {lines[look + 2].strip().casefold()}"
-                    if triple == bare_cf:
-                        return index
+                return _chapter_start_at(lines, index)
+            if consumed >= 4:
+                break
 
     # Letter-spaced headings: expanded character spacing in the source document
     # makes pdftotext emit "C h ư ơn g 2 1  T i ê u ..." with irregular gaps,
